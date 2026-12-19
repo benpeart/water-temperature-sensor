@@ -1,0 +1,20 @@
+alias: Wood Boiler data stale
+description: Notify when the wood boiler temperature has not updated for 10 minutes (device offline, or online with no valid readings)
+triggers:
+  - trigger: template
+    value_template: >-
+      {% set s = states.sensor.wood_boiler_temperature %}
+      {{ s is not none and (now() - s.last_reported).total_seconds() > 600 }}
+conditions: []
+actions:
+  - action: notify.notify
+    data:
+      title: Wood boiler sensor not reporting
+      message: >-
+        {% set s = states('sensor.wood_boiler_temperature') %}
+        {% if s in ['unavailable', 'unknown'] %}
+        No wood boiler temperature for 10 minutes: the device is offline (check power and Wi-Fi).
+        {% else %}
+        No wood boiler temperature update for 10 minutes: the device is online but is sending no valid readings (check the thermocouple wiring; see the Rejected readings entity). Last value {{ s }} F.
+        {% endif %}
+mode: single

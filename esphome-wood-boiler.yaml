@@ -1,49 +1,177 @@
 esphome:
   name: wood-boiler
-  platform: ESP8266
-  board: d1_mini  
+
+esp8266:
+  board: d1_mini
+
+# Tuning for the glitch filter on the temperature sensor (see the filters below).
+substitutions:
+  gate_base_c: "2.0"            # C of jump always allowed between accepted values (sensor noise)
+  max_drop_c_per_min: "0.15"    # fastest believable cooling (real worst case seen so far is ~0.09)
+  max_rise_c_per_min: "1.0"     # fastest believable heating (real reheating reaches ~0.85, and the thermocouple
+                                # recovers from a glitch faster still; glitches are always low, so this is generous)
+  gate_cap_min: "120"           # the drop/rise allowance stops growing after this many minutes
+  hold_min: "60"                # while rejecting, keep publishing the last good value for this long,
+                                # then stop publishing (Home Assistant's stale-data alert takes over)
+  rise_accept_min: "10"         # a reading ABOVE the last good one is accepted after this long (bad glitches are low)
 
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
-  fast_connect: true
+  min_auth_mode: WPA2   # IoT-2.4G is WPA2-Personal
+  # fast_connect is intentionally NOT set: it joins the first AP found instead of the strongest.
 
 # Enable Home Assistant API
 api:
-
-# Enable MQTT support
-#mqtt:
-#  broker: !secret mqtt_addr
-#  username: !secret mqtt_user
-#  password: !secret mqtt_password
 
 # Enable logging
 logger:
 
 # Enable OTA updates
 ota:
+  - platform: esphome
 
 # Enable SPI for sensors
 spi:
   miso_pin: D6
   clk_pin: D5
 
+debug:
+  update_interval: 60s
+
+# State for the outlier gate in the temperature filter below.
+globals:
+  - id: last_good_c        # last temperature (C) that passed the gate
+    type: float
+    initial_value: 'NAN'
+  - id: last_good_ms       # millis() when it was accepted
+    type: uint32_t
+    initial_value: '0'
+  - id: rejected_count     # readings dropped by the gate since boot
+    type: int
+    initial_value: '0'
+  - id: holding            # true while the gate is rejecting readings
+    type: bool
+    initial_value: 'false'
+
 sensor:
   - platform: max31855
+    id: boiler_temp
     name: "Wood Boiler Temperature"
     cs_pin: D8
-    update_interval: 30s
-
-    # Optional variables:
+    update_interval: 5s
     unit_of_measurement: "°C"
     icon: "mdi:water-boiler"
     device_class: "temperature"
     state_class: "measurement"
     accuracy_decimals: 1
 
-    # The sensor is noisy so filter outliers from the received sensor data
+    # Every raw reading is also published (every 30 s) as "Temperature (raw)" so the real glitches
+    # can be seen in Home Assistant's history and the filter tuned from facts.
+    on_raw_value:
+      then:
+        - sensor.template.publish:
+            id: boiler_raw
+            state: !lambda 'return x;'
+
+    # The thermocouple returns short spikes, brief drops, and wrong very low readings that can last
+    # from minutes to over an hour.  The boiler's real temperature moves slowly (a ~14 C swing over
+    # an hour, cooling no faster than ~0.1 C/min), so that is used to tell real changes from glitches.
+    # Publishes a value about every 25 s.
     filters:
+      # 1. Drop fault readings (NaN) and physically impossible values.
+      - lambda: |-
+          if (std::isnan(x) || x < -40.0f || x > 130.0f) return {};
+          return x;
+      # 2. Median of each batch of 5 readings (25 s): removes short spikes and dropouts.
       - median:
-          window_size: 11
-          send_every: 6
+          window_size: 5
+          send_every: 5
           send_first_at: 5
+      # 3. Plausibility gate for long glitches.  A value is accepted only if it is within an allowance of
+      #    the last accepted value: base + rate * minutes since it was accepted, with a small rate for
+      #    drops (water cools slowly) and a larger one for rises.  The allowance stops growing after
+      #    gate_cap_min, so a long glitch can never "wear the gate down".  A value above the last good one
+      #    is accepted after rise_accept_min, so a bad starting value cannot lock the sensor out.
+      #    While rejecting, the last good value is re-published (so Home Assistant sees a steady value)
+      #    for hold_min; after that nothing is published and the stale-data alert fires.
+      - lambda: |-
+          uint32_t now = millis();
+          if (!std::isnan(id(last_good_c))) {
+            float minutes = (uint32_t) (now - id(last_good_ms)) / 60000.0f;
+            float grow = std::min(minutes, ${gate_cap_min}.0f);
+            float lo = id(last_good_c) - (${gate_base_c}f + ${max_drop_c_per_min}f * grow);
+            float hi = id(last_good_c) + (${gate_base_c}f + ${max_rise_c_per_min}f * grow);
+            bool ok = (x >= lo && x <= hi) || (x > id(last_good_c) && minutes >= ${rise_accept_min}.0f);
+            if (!ok) {
+              id(rejected_count)++;
+              id(holding) = true;
+              if (minutes >= ${hold_min}.0f) return {};
+              return id(last_good_c);
+            }
+          }
+          id(holding) = false;
+          id(last_good_c) = x;
+          id(last_good_ms) = now;
+          return x;
+      # 4. Light smoothing over the last 4 values (about 100 s).
+      - sliding_window_moving_average:
+          window_size: 4
+          send_every: 1
+
+  # --- diagnostics ---
+  - platform: template
+    id: boiler_raw
+    name: "Temperature (raw)"
+    update_interval: never
+    unit_of_measurement: "°C"
+    device_class: "temperature"
+    state_class: "measurement"
+    accuracy_decimals: 1
+    entity_category: diagnostic
+    filters:
+      - throttle: 30s
+  - platform: template
+    name: "Rejected readings"
+    lambda: 'return id(rejected_count);'
+    update_interval: 60s
+    accuracy_decimals: 0
+    state_class: total_increasing
+    entity_category: diagnostic
+    icon: "mdi:filter-remove"
+  - platform: wifi_signal
+    name: "WiFi signal"
+    update_interval: 60s
+    entity_category: diagnostic
+  - platform: uptime
+    name: "Uptime"
+    entity_category: diagnostic
+  - platform: debug
+    free:
+      name: "Free heap"
+      entity_category: diagnostic
+
+binary_sensor:
+  - platform: template
+    name: "Holding last reading"
+    lambda: 'return id(holding);'
+    entity_category: diagnostic
+    icon: "mdi:pause-circle-outline"
+
+text_sensor:
+  - platform: wifi_info
+    ip_address:
+      name: "IP address"
+      entity_category: diagnostic
+    ssid:
+      name: "Connected SSID"
+      entity_category: diagnostic
+  - platform: debug
+    reset_reason:
+      name: "Reset reason"
+      entity_category: diagnostic
+
+button:
+  - platform: restart
+    name: "Restart"
+    entity_category: config
